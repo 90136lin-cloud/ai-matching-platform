@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>AI 落地案件媒合平台</title>
+    <script type="module" crossorigin src="./assets/index-B9FSugWU.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-C6IY6UaY.css">
+  <script src="pyodide/pyodide.js"></script>
+<script>
+// Runs matcher.demo.handle() in the browser with Pyodide; the page's api() calls this.
+// The artifact host serves no .zip or .whl files, so the standard library and the
+// packages ride base64 in pyodide/archives.json; Pyodide's fetch() of them is answered from it.
+(() => {
+  const archives = fetch("pyodide/archives.json").then((r) => r.json());
+  // Only the studio has it (pandas): fetched the first time a package is not in archives.json.
+  let extra = null;
+  const extraArchives = () =>
+    (extra ??= realFetch("pyodide/archives-pandas.json").then((r) => (r.ok ? r.json() : {})).catch(() => ({})));
+  const realFetch = window.fetch.bind(window);
+  window.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const name = url.split("?")[0].split("/").pop();
+    if (/\.(zip|whl)$/.test(name)) {
+      let packed = (await archives)[name];
+      if (!packed) packed = (await extraArchives())[name];
+      if (packed) {
+        const raw = atob(packed);
+        const bytes = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        return new Response(bytes, { headers: { "content-type": "application/octet-stream" } });
+      }
+    }
+    return realFetch(input, init);
+  };
+})();
+window.studioDemo = {
+  load() {
+    try {
+      const text = localStorage.getItem("studio.db");
+      if (!text) return null;
+      const raw = atob(text);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      return bytes;
+    } catch {
+      return null;
+    }
+  },
+  store(bytes) {
+    try {
+      let raw = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) raw += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      localStorage.setItem("studio.db", btoa(raw));
+    } catch {
+      /* storage full or off: this visit still works, it just will not be kept */
+    }
+  },
+  save() {},
+  reset() {
+    try {
+      localStorage.removeItem("studio.db");
+      localStorage.removeItem("studio.platform.session");
+    } catch {}
+    location.reload();
+  },
+};
+window.pyBackend = (() => {
+  const t0 = Date.now();
+  // What went wrong, shown on the page: blocked requests and errors are otherwise invisible in an embedded frame.
+  const problems = [];
+  document.addEventListener("securitypolicyviolation", (e) => problems.push(`被頁面安全規則擋下：${e.blockedURI || "(inline)"}（${e.violatedDirective}）`));
+  window.addEventListener("error", (e) => problems.push(`錯誤：${e.message}`));
+  window.addEventListener("unhandledrejection", (e) => problems.push(`錯誤：${e.reason && e.reason.message ? e.reason.message : e.reason}`));
+  const why = () => (problems.length ? ` 原因：${[...new Set(problems)].slice(0, 4).join("；")}` : "");
+  let last = null;
+  const show = () => {
+    const el = document.getElementById("pyStatus");
+    if (!el || !last) return;
+    el.hidden = false;
+    el.textContent = last.text;
+    el.className = last.bad ? "err" : "note";
+  };
+  // The loader runs in <head>, before the status line exists: keep the latest and show it once it does.
+  const status = (text, bad) => {
+    last = { text, bad };
+    show();
+  };
+  document.addEventListener("DOMContentLoaded", show);
+  const step = (n, what) => status(`正在瀏覽器裡載入 Python：${n}/4 ${what}（已經過 ${Math.round((Date.now() - t0) / 1000)} 秒）`);
+  const timeout = setTimeout(() => {
+    if (last && !last.done) status(`Python 載入超過 45 秒，停在「${last.text}」。${why()}`, true);
+  }, 45000);
+  const ready = (async () => {
+    try {
+      if (typeof loadPyodide !== "function") throw new Error("Pyodide 沒有載入（可能被瀏覽器或網路擋下）");
+      step(1, "下載 Python 執行環境");
+      const py = await loadPyodide({ indexURL: new URL("pyodide/", location.href).href });
+      step(2, "安裝 pydantic");
+      await py.loadPackage(["pydantic", "sqlite3"]);
+      step(3, "載入我們的 Python 模組");
+      const bundle = await (await fetch("py-bundle.json")).json();
+      for (const [path, source] of Object.entries(bundle.files)) {
+        const dir = `/app/${path}`.split("/").slice(0, -1).join("/");
+        py.FS.mkdirTree(dir);
+        py.FS.writeFile(`/app/${path}`, source);
+      }
+      step(4, "啟動");
+      py.runPython("import sys; sys.path.insert(0, '/app')");
+      py.FS.mkdirTree("/data");
+      const kept = window.studioDemo.load();
+      if (kept) py.FS.writeFile("/data/studio.db", kept);
+      py.runPython("import os; os.environ['STUDIO_DB'] = '/data/studio.db'; from studio import db; db.init()");
+      window.studioDemo.save = () => window.studioDemo.store(py.FS.readFile("/data/studio.db"));
+      window.studioDemo.save();
+      let pandas = null;
+      window.studioDemo.pandas = () => (pandas ??= py.loadPackage(["pandas"]));
+      const handle = py.pyimport("studio.router").handle;
+      const version = py.runPython("import sys; sys.version.split()[0]");
+      clearTimeout(timeout);
+      status(`Python ${version} 正在你的瀏覽器裡執行（Pyodide ${bundle.pyodide}，程式版本 ${bundle.commit}）。API、帳號、推薦、週報和 SQLite 資料庫都在 Python 裡，沒有後端伺服器；資料存在這個瀏覽器裡。`);
+      last.done = true;
+      return handle;
+    } catch (error) {
+      clearTimeout(timeout);
+      status(`Python 載入失敗：${error && error.message ? error.message : error}${why()}`, true);
+      last.done = true;
+      throw error;
+    }
+  })();
+  return async (method, path, body, authorization) => {
+    const handle = await ready;
+    if (path.startsWith("/api/insights")) await window.studioDemo.pandas();
+    const reply = JSON.parse(handle(method, path, body ? JSON.stringify(body) : null, authorization || null));
+    if (method !== "GET" || path.startsWith("/api/auth/login")) window.studioDemo.save();
+    return reply;
+  };
+})();
+</script>
+<script>
+// Every fetch("/api/...") goes to the Python router; everything else is a normal fetch.
+(() => {
+  const pageFetch = window.fetch;
+  window.fetch = async (input, init = {}) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (typeof url !== "string" || !url.startsWith("/api/")) return pageFetch(input, init);
+    const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+    const reply = await window.pyBackend(init.method || "GET", url, init.body ? JSON.parse(init.body) : null,
+      headers.get("Authorization"));
+    const body = reply.status === 204 ? null : JSON.stringify(reply.body);
+    return new Response(body, { status: reply.status, headers: { "content-type": "application/json" } });
+  };
+  // The page has no status line of its own: a small one in the corner says Python is running.
+  // It never takes a click (pointer-events: none), and once Python is up it shrinks to a tag.
+  document.addEventListener("DOMContentLoaded", () => {
+    const el = document.createElement("p");
+    el.id = "pyStatus";
+    el.setAttribute("role", "status");
+    el.style.cssText = "position:fixed;right:12px;bottom:12px;z-index:2147483000;pointer-events:none;" +
+      "max-width:min(520px,calc(100vw - 24px));margin:0;padding:6px 12px;border-radius:999px;" +
+      "font:13px/1.5 system-ui,sans-serif;color:#0b3b2e;background:rgba(255,255,255,.9);" +
+      "box-shadow:0 2px 12px rgba(0,0,0,.12);transition:opacity .2s";
+    document.body.append(el);
+    new MutationObserver(() => {
+      if (el.dataset.short || !/瀏覽器裡執行/.test(el.textContent || "")) return;
+      const full = el.textContent || "";
+      el.dataset.short = "pending";
+      setTimeout(() => {
+        el.dataset.short = "1";
+        el.textContent = "Python 執行中";
+        el.title = full;
+        el.setAttribute("aria-label", full);
+        el.style.opacity = ".85";
+      }, 6000);
+    }).observe(el, { childList: true, characterData: true, subtree: true });
+  });
+})();
+</script>
+</head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
